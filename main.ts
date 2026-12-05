@@ -18,7 +18,11 @@
 //    of the last 3 days < 1.09x the first 3) AND established games are
 //    declining, the week is a no-breakout week: output [] (any pick scores 0).
 //  - Otherwise rank by projected 30-day total and keep every game projected
-//    to reach >= 60,000 visits, at most 10, likeliest first.
+//    to reach >= 60,000 visits, at most 10, likeliest first — but no more
+//    than the week's pick cap (2 quiet / 4 normal / 10 viral, from the
+//    share of fast growers and the established games' median slope): the
+//    score divides by max(#picks, #breakouts), so extra picks in a quiet
+//    week cost more than they can earn.
 //
 // Deterministic: no randomness, no clock, no network. Pure arithmetic, so
 // two runs write identical bytes. Runs in milliseconds on 340 games.
@@ -122,19 +126,46 @@ function platformRatio(games: Game[]): number {
   return last / Math.max(1, first);
 }
 
+function logSlope(g: Game): number {
+  const d = g.daily_visits;
+  const nz = d.map((x, i) => (x > 0 ? i : -1)).filter((i) => i >= 0);
+  if (nz.length < 3) return 0;
+  const win = nz.slice(-7);
+  const ys = win.map((i) => Math.log(d[i] + 1));
+  return theilSen(win.map((_, k) => k), ys);
+}
+
 function medianEstablishedSlope(games: Game[]): number {
   const slopes: number[] = [];
   for (const g of games) {
     if (g.visits < 25000) continue;
     const d = g.daily_visits;
     const nz = d.map((x, i) => (x > 0 ? i : -1)).filter((i) => i >= 0);
-    if (nz.length >= 7) {
-      const win = nz.slice(-7);
-      const ys = win.map((i) => Math.log(d[i] + 1));
-      slopes.push(theilSen([0, 1, 2, 3, 4, 5, 6], ys));
-    }
+    if (nz.length >= 7) slopes.push(logSlope(g));
   }
   return slopes.length ? median(slopes) : 0;
+}
+
+// Week-type pick cap. The score's denominator is max(#picks, #breakouts),
+// so over-picking in a quiet week (2-4 breakouts) is heavily penalised
+// while in a viral week (11-18) the denominator is fixed at 10 ranks.
+// The simulation's week kinds show in the data (RULES): a viral week has
+// the platform drifting up and many games growing fast; a quiet week has
+// few fast growers. f05 = share of eligible games whose log-slope exceeds
+// +0.05/day separates the kinds in the practice set (quiet <=0.234,
+// normal 0.260-0.309, viral >=0.374), with the established-games median
+// slope as a second signal (viral >=+0.017). Caps 2/4/10 sit in the
+// middle of each kind's breakout range; a misclassified week still scores
+// at or above the uncapped version.
+function weekPickCap(games: Game[]): number {
+  const elig = games.filter((g) => g.visits < 25000);
+  if (!elig.length) return 10;
+  const fast = elig.filter((g) => logSlope(g) > 0.05).length;
+  const f05 = fast / elig.length;
+  const mS = medianEstablishedSlope(games);
+  if (mS >= 0.012 || f05 >= 0.3) return 10; // viral week
+  if (f05 >= 0.24 || mS >= -0.005) return 4; // normal week
+  return 2; // quiet week
 }
 
 function rank(snapshot: { games: Game[] }): string[] {
@@ -162,9 +193,10 @@ function rank(snapshot: { games: Game[] }): string[] {
   }
   scored.sort((a, b) => (b.proj - a.proj) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   if (!scored.length || scored[0].proj < E_EMPTY) return [];
+  const cap = weekPickCap(games);
   return scored
     .filter((s) => s.proj >= T_INCLUDE)
-    .slice(0, 10)
+    .slice(0, cap)
     .map((s) => s.id);
 }
 
